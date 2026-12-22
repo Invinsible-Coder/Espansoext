@@ -1,0 +1,65 @@
+# Sample Espanso v2 match file fixture for tests and local development.
+
+imports:
+  - ./_shared.yml
+
+global_vars:
+  - name: org_name
+    type: echo
+    params:
+      echo: "Acme Corp"
+
+matches:
+  # Simple text replacement
+  - trigger: ":espanso"
+    replace: "Hi there from Espanso!"
+    label: "Greeting"
+    search_terms:
+      - hello
+      - greeting
+
+  # Word match with case propagation
+  - trigger: "teh"
+    replace: "the"
+    word: true
+    propagate_case: true
+
+  # Multiple triggers for a single replacement
+  - triggers:
+      - ":addr"
+      - ":address"
+    replace: |-
+      123 Main Street
+      Springfield, IL 62701
+    label: "Mailing Address"
+
+  # Dynamic variable expansion (date)
+  - trigger: ":today"
+    replace: "{{mydate}}"
+    label: "Current ISO Date"
+    vars:
+      - name: mydate
+        type: date
+        params:
+          format: "%Y-%m-%d"
+
+  # Regex trigger
+  - regex: ":greet\\((?P<name>.*)\\)"
+    replace: "Hello, {{name}}!"
+    label: "Personalized Greeting"
+
+  # Form match preserving unmodeled Espanso fields
+  - trigger: ":ticket"
+    form: "Ticket #[[id]] - [[summary]]"
+    label: "Ticket Reference"
+    force_mode: clipboard
+    form_fields:
+      id:
+        multiline: false
+      summary:
+        multiline: true
+
+  # Scalar-like string replacement must stay a string on round-trip
+  - trigger: ":boolstr"
+    replace: "true"
+    label: "Literal True String"

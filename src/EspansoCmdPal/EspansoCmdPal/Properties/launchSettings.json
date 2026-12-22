@@ -1,0 +1,11 @@
+{
+  "profiles": {
+    "EspansoCmdPal (Package)": {
+      "commandName": "MsixPackage",
+      "doNotLaunchApp": true
+    },
+    "EspansoCmdPal (Unpackaged)": {
+      "commandName": "Project"
+    }
+  }
+}

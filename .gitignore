@@ -1,0 +1,9 @@
+# Build outputs
+bin/
+obj/
+build-logs/
+
+# MSIX packaging outputs
+*.msix
+AppPackages/
+msix-out/

@@ -1,0 +1,286 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore core solution
+        run: dotnet restore EspansoCmdPal.sln
+
+      - name: Run core tests
+        run: dotnet test EspansoCmdPal.sln --no-restore --configuration Release --logger "trx;LogFileName=core-tests.trx" --results-directory build-logs
+
+      - name: Restore extension solution
+        run: dotnet restore src/EspansoCmdPal/EspansoCmdPal.sln --configfile src/EspansoCmdPal/nuget.config
+
+      - name: Build extension solution (Release x64)
+        run: dotnet build src/EspansoCmdPal/EspansoCmdPal.sln --no-restore --configuration Release -p:Platform=x64 -bl:build-logs/espanso-cmdpal-x64-release.binlog "-flp:logfile=build-logs/espanso-cmdpal-x64-release.log;verbosity=normal"
+
+      - name: Publish extension (Release win-x64)
+        run: dotnet publish src/EspansoCmdPal/EspansoCmdPal/EspansoCmdPal.csproj --configuration Release -p:Platform=x64 -p:PublishProfile=win-x64.pubxml -r win-x64 -bl:build-logs/espanso-cmdpal-publish-win-x64.binlog "-flp:logfile=build-logs/espanso-cmdpal-publish-win-x64.log;verbosity=normal"
+
+      - name: Package MSIX (Release win-x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msixOut = Join-Path $PWD 'msix-out'
+          New-Item -ItemType Directory -Force -Path $msixOut | Out-Null
+          $msixOutMsBuild = ($msixOut -replace '\\', '/') + '/'
+
+          Write-Host 'Attempting SDK/MSBuild MSIX packaging...'
+          $ErrorActionPreference = 'Continue'
+          dotnet build src/EspansoCmdPal/EspansoCmdPal/EspansoCmdPal.csproj `
+            --configuration Release `
+            -p:Platform=x64 `
+            -r win-x64 `
+            -p:GenerateAppxPackageOnBuild=true `
+            "-p:AppxPackageDir=$msixOutMsBuild" `
+            -p:AppxBundle=Never `
+            -p:UapAppxPackageBuildMode=SideloadOnly `
+            -p:AppxPackageSigningEnabled=false `
+            -p:SelfContained=true `
+            -p:PublishSingleFile=false `
+            -p:PublishReadyToRun=true `
+            -bl:build-logs/espanso-cmdpal-msix-x64.binlog `
+            "-flp:logfile=build-logs/espanso-cmdpal-msix-x64.log;verbosity=normal"
+          $sdkExit = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+
+          if ($sdkExit -ne 0) {
+            Write-Host "::warning::MSBuild MSIX packaging exited with code $sdkExit; checking for emitted .msix or falling back to makeappx.exe."
+          }
+
+          $existingMsix = Get-ChildItem -Path $msixOut -Recurse -Filter '*.msix' -ErrorAction SilentlyContinue
+          if (-not $existingMsix) {
+            $searchRoots = @(
+              'src/EspansoCmdPal/EspansoCmdPal/AppPackages',
+              'src/EspansoCmdPal/EspansoCmdPal/bin'
+            ) | Where-Object { Test-Path $_ }
+
+            foreach ($root in $searchRoots) {
+              $found = Get-ChildItem -Path $root -Recurse -File -Filter '*.msix' -ErrorAction SilentlyContinue
+              if ($found) {
+                $existingMsix = $found
+                break
+              }
+            }
+          }
+
+          if ($existingMsix) {
+            $selectedMsix = $existingMsix | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+            $flattenedDest = Join-Path $PWD $selectedMsix.Name
+            if ($selectedMsix.FullName -ne $flattenedDest) {
+              Copy-Item -Path $selectedMsix.FullName -Destination $flattenedDest -Force
+            }
+            Remove-Item -Path $msixOut -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "Flattened SDK MSIX package to: $flattenedDest"
+            exit 0
+          }
+
+          Write-Host 'No .msix emitted by SDK targets; falling back to makeappx.exe pack...'
+          $makeAppx = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe' -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $makeAppx) {
+            throw 'makeappx.exe was not found under Windows Kits\10\bin\*\x64.'
+          }
+
+          $publishDir = 'src/EspansoCmdPal/EspansoCmdPal/bin/Release/net10.0-windows10.0.26100.0/win-x64/publish'
+          if (-not (Test-Path $publishDir)) {
+            throw "Publish directory not found: $publishDir"
+          }
+
+          $staging = Join-Path $env:RUNNER_TEMP 'espanso-msix-staging'
+          if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item -Path (Join-Path $publishDir '*') -Destination $staging -Recurse -Force
+
+          $manifestDest = Join-Path $staging 'AppxManifest.xml'
+          if (-not (Test-Path $manifestDest)) {
+            $builtManifest = Get-ChildItem -Path 'src/EspansoCmdPal/EspansoCmdPal/bin' -Recurse -Filter 'AppxManifest.xml' -ErrorAction SilentlyContinue |
+              Select-Object -First 1 -ExpandProperty FullName
+            if ($builtManifest) {
+              Copy-Item -Path $builtManifest -Destination $manifestDest -Force
+            } else {
+              $rawManifest = Get-Content 'src/EspansoCmdPal/EspansoCmdPal/Package.appxmanifest' -Raw
+              $rawManifest = $rawManifest.Replace('$targetnametoken$', 'EspansoCmdPal').Replace('$targetentrypoint$', 'Windows.FullTrustApplication')
+              Set-Content -Path $manifestDest -Value $rawManifest -Encoding UTF8 -NoNewline
+            }
+          }
+
+          $assetsDest = Join-Path $staging 'Assets'
+          if (-not (Test-Path $assetsDest)) {
+            Copy-Item -Path 'src/EspansoCmdPal/EspansoCmdPal/Assets' -Destination $assetsDest -Recurse -Force
+          }
+
+          $outputMsix = Join-Path $PWD 'EspansoCmdPal_win-x64.msix'
+          & $makeAppx pack /d $staging /p $outputMsix /o
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $outputMsix)) {
+            throw "makeappx.exe pack failed with exit code $LASTEXITCODE."
+          }
+          Remove-Item -Path $msixOut -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host "Flattened fallback MSIX package to: $outputMsix"
+
+      - name: Sign MSIX (if PFX secrets are configured)
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msixFiles = Get-ChildItem -Path '.' -File -Filter '*.msix' -ErrorAction SilentlyContinue
+          if (-not $msixFiles) {
+            Write-Host '::warning::No .msix file found at repository root to sign.'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### MSIX Packaging Warning'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value 'No `.msix` package was produced. Inspect `build-logs` for MSBuild / `makeappx.exe` diagnostics.'
+            exit 0
+          }
+
+          $hasPfx = -not [string]::IsNullOrWhiteSpace($env:PFX_BASE64)
+          $hasPassword = -not [string]::IsNullOrWhiteSpace($env:PFX_PASSWORD)
+
+          if (-not $hasPfx -and -not $hasPassword) {
+            Write-Host '::warning::PFX_BASE64 and PFX_PASSWORD secrets are not set. Emitting unsigned test .msix; certificate installation and signing are required before sideloading.'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### Unsigned Test MSIX Warning'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value 'The generated `.msix` package is **unsigned** because `PFX_BASE64` and `PFX_PASSWORD` GitHub Secrets are not configured.'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value 'Before sideloading on Windows, you must sign the `.msix` with a trusted certificate (`signtool.exe sign /f <cert.pfx> /p <password> /fd SHA256 <package.msix>`) and install/trust the corresponding certificate (`.cer`).'
+            exit 0
+          }
+
+          if ($hasPfx -xor $hasPassword) {
+            $missing = if (-not $hasPfx) { 'PFX_BASE64' } else { 'PFX_PASSWORD' }
+            $present = if ($hasPfx) { 'PFX_BASE64' } else { 'PFX_PASSWORD' }
+            Write-Host "::error::Incomplete signing configuration: $present is set, but $missing is missing or empty."
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### MSIX Signing Failed'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ('`{0}` is configured, but `{1}` is missing or empty. Set both secrets or remove both to produce an unsigned test `.msix`.' -f $present, $missing)
+            exit 1
+          }
+
+          $signtool = $null
+          $kitCandidates = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue |
+            Sort-Object {
+              $verDir = $_.Directory.Parent.Name
+              $parsed = $null
+              if ([version]::TryParse($verDir, [ref]$parsed)) { $parsed } else { [version]'0.0.0.0' }
+            }, FullName -Descending
+          if ($kitCandidates) {
+            $signtool = $kitCandidates[0].FullName
+          } else {
+            Write-Host 'signtool.exe not found under Windows Kits\10\bin\*\x64; trying where.exe signtool...'
+            $whereOutput = & where.exe signtool 2>$null
+            if ($LASTEXITCODE -eq 0 -and $whereOutput) {
+              $firstMatch = ($whereOutput | Select-Object -First 1).Trim()
+              if ($firstMatch -and (Test-Path $firstMatch)) {
+                $signtool = $firstMatch
+              }
+            }
+          }
+
+          if (-not $signtool) {
+            Write-Host '::error::signtool.exe could not be found under C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe or via where.exe signtool.'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### MSIX Signing Failed'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '`signtool.exe` was not found in Windows Kits (`C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe`) or on `PATH` (`where.exe signtool`).'
+            exit 1
+          }
+
+          Write-Host "Using signtool.exe: $signtool"
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'espanso-signing-cert.pfx'
+          $cert = $null
+          try {
+            $normalizedBase64 = $env:PFX_BASE64 -replace '\s+', ''
+            try {
+              $pfxBytes = [Convert]::FromBase64String($normalizedBase64)
+            }
+            catch {
+              Write-Host "::error::Failed to decode PFX_BASE64 (length=$($normalizedBase64.Length)): $($_.Exception.Message)"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### MSIX Signing Failed'
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value 'Failed to base64-decode `PFX_BASE64`. Verify the secret contains raw base64 bytes of the `.pfx` file (no PEM headers or truncation).'
+              throw
+            }
+
+            if ($pfxBytes.Length -eq 0) {
+              Write-Host '::error::PFX_BASE64 decoded to 0 bytes.'
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### MSIX Signing Failed'
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '`PFX_BASE64` decoded to an empty byte array.'
+              throw 'PFX_BASE64 decoded to 0 bytes.'
+            }
+
+            Write-Host "Decoded PFX payload ($($pfxBytes.Length) bytes)."
+            [IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+
+            try {
+              $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($pfxPath, $env:PFX_PASSWORD)
+            }
+            catch {
+              Write-Host "::error::Failed to import PFX certificate with PFX_PASSWORD: $($_.Exception.Message)"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### MSIX Signing Failed'
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value 'Failed to import the decoded `.pfx` certificate. Check that `PFX_BASE64` is a valid PKCS#12/PFX archive and `PFX_PASSWORD` is correct.'
+              throw
+            }
+
+            Write-Host "Loaded certificate: Subject='$($cert.Subject)', Thumbprint='$($cert.Thumbprint)', NotAfter='$($cert.NotAfter.ToString('u'))', HasPrivateKey=$($cert.HasPrivateKey)"
+            if (-not $cert.HasPrivateKey) {
+              Write-Host '::error::Imported PFX certificate does not contain a private key; cannot sign MSIX.'
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### MSIX Signing Failed'
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value 'The imported `.pfx` certificate does not contain a private key required for code signing.'
+              throw 'Imported PFX certificate has no private key.'
+            }
+
+            foreach ($msix in $msixFiles) {
+              Write-Host "Signing $($msix.Name)..."
+              $prevEap = $ErrorActionPreference
+              $ErrorActionPreference = 'Continue'
+              $signOutput = & $signtool sign /f $pfxPath /p $env:PFX_PASSWORD /fd SHA256 $msix.FullName 2>&1
+              $signExit = $LASTEXITCODE
+              $ErrorActionPreference = $prevEap
+
+              if ($signOutput) {
+                $signOutput | ForEach-Object { Write-Host $_.ToString() }
+              }
+
+              if ($signExit -ne 0) {
+                Write-Host "::error::signtool.exe failed for $($msix.Name) with exit code $signExit."
+                Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### MSIX Signing Failed'
+                Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ('`signtool.exe` failed to sign `{0}` with exit code `{1}`.' -f $msix.Name, $signExit)
+                throw "signtool.exe failed for $($msix.Name) with exit code $signExit."
+              }
+            }
+
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### MSIX Signing'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ('Signed {0} `.msix` package(s) using `PFX_BASE64` and `signtool.exe /fd SHA256`.' -f $msixFiles.Count)
+          }
+          finally {
+            if ($null -ne $cert) {
+              $cert.Dispose()
+            }
+            Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload build logs (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs
+          if-no-files-found: ignore
+          path: build-logs/**
+
+      - name: Upload MSIX package
+        uses: actions/upload-artifact@v7
+        with:
+          name: espanso-cmdpal-win-x64-msix
+          if-no-files-found: error
+          path: '*.msix'
